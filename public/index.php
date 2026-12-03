@@ -20,6 +20,8 @@ use PosAdmin\Controller\AdminEmpresaModuloController;
 use PosAdmin\Controller\AdminEmpresaPermisoController;
 use PosAdmin\Controller\AdminEmpresaEntitlementController;
 use PosAdmin\Controller\AdminEmpresaCommercialController;
+use PosAdmin\Controller\AdminFiscalCupoController;
+use PosAdmin\Controller\InternalFiscalCupoController;
 use PosAdmin\Controller\AdminEmpresaConfiguracionController;
 use PosAdmin\Controller\AdminCategoriaNegocioController;
 use PosAdmin\Controller\AdminInventoryImportController;
@@ -52,7 +54,7 @@ if (strpos($route, '/index.php') === 0) {
 $route = $route === '' ? '/' : $route;
 // ====================== CORS (basico por ahora) ======================
 header('Access-Control-Allow-Credentials: true');
-header('Access-Control-Allow-Headers: Content-Type, Authorization');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Bersano-Internal-Key');
 header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
 
 // OJO: con cookies HttpOnly + navegador, NO puede ser "*" con credentials.
@@ -118,6 +120,45 @@ if ($route === '/health' && $method === 'GET') {
   exit;
 }
 
+// Canal interno servidor-a-servidor de cupos fiscales. No usa JWT/cookies:
+// exige exclusivamente X-Bersano-Internal-Key y nunca se expone al tenant.
+if ($route === '/internal/fiscal-cupos/reservas' && $method === 'POST') {
+  (new InternalFiscalCupoController())->reserve($body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/consumir$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->consume((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/dian/aceptado$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->dianAccepted((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/liberar$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->release((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/remoto/enviado$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->remoteSendStarted((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/remoto/no-aceptado$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->remoteNotAccepted((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/remoto/aceptado$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->remoteReservationAccepted((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/fiscal-cupos/reservas/(\d+)/remoto/liberado$#', $route, $m) && $method === 'POST') {
+  (new InternalFiscalCupoController())->remoteReleaseConfirmed((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/internal/empresas/(\d+)/fiscal-cupos/resumen$#', $route, $m) && $method === 'GET') {
+  (new InternalFiscalCupoController())->summary((int)$m[1]);
+  exit;
+}
+
 // Admin Auth (no requiere requireAdmin)
 if ($route === '/admin/auth/login' && $method === 'POST') {
   (new AdminAuthController())->login($body);
@@ -180,6 +221,21 @@ if ($route === '/admin/saas/planes' && $method === 'GET') {
   (new AdminSaasController())->listPlans();
   exit;
 }
+if ($route === '/admin/saas/familias-publicas' && $method === 'GET') {
+  requireAdmin();
+  (new AdminSaasController())->listPublicFamilies();
+  exit;
+}
+if ($route === '/admin/saas/familias-publicas' && $method === 'POST') {
+  requireAdmin();
+  (new AdminSaasController())->createPublicFamily($body);
+  exit;
+}
+if (preg_match('#^/admin/saas/familias-publicas/(\d+)$#', $route, $m) && $method === 'PUT') {
+  requireAdmin();
+  (new AdminSaasController())->updatePublicFamily((int)$m[1], $body);
+  exit;
+}
 if ($route === '/admin/saas/complementos' && $method === 'GET') {
   requireAdmin();
   (new AdminEmpresaCommercialController())->catalog();
@@ -203,6 +259,16 @@ if (preg_match('#^/admin/saas/planes/(\d+)$#', $route, $m) && $method === 'PUT')
 if (preg_match('#^/admin/saas/planes/(\d+)/publico$#', $route, $m) && $method === 'GET') {
   requireAdmin();
   (new AdminSaasController())->showPlanPublicProfile((int)$m[1]);
+  exit;
+}
+if (preg_match('#^/admin/saas/planes/(\d+)/publico/funciones-disponibles$#', $route, $m) && $method === 'GET') {
+  requireAdmin();
+  (new AdminSaasController())->listAvailablePlanPublicFeatures((int)$m[1]);
+  exit;
+}
+if (preg_match('#^/admin/saas/planes/(\d+)/publico/funciones$#', $route, $m) && $method === 'POST') {
+  requireAdmin();
+  (new AdminSaasController())->importPlanPublicFeatures((int)$m[1], $body);
   exit;
 }
 if (preg_match('#^/admin/saas/planes/(\d+)/publico$#', $route, $m) && $method === 'PUT') {
@@ -291,6 +357,38 @@ if ($route === '/admin/tenant-health' && $method === 'GET') {
 if (preg_match('#^/admin/tenant-health/(\d+)$#', $route, $m) && $method === 'GET') {
   requireAdmin();
   (new AdminTenantHealthController())->show((int)$m[1]);
+  exit;
+}
+
+// Cupos fiscales Laravel (interno, protegido; no se expone a tenant).
+if ($route === '/admin/fiscal/cupos/resumen' && $method === 'GET') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->summary();
+  exit;
+}
+if ($route === '/admin/fiscal/cupos/sincronizaciones' && $method === 'POST') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->sync();
+  exit;
+}
+if ($route === '/admin/fiscal/cupos/paquetes' && $method === 'GET') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->packages();
+  exit;
+}
+if (preg_match('#^/admin/empresas/(\d+)/fiscal-cupos/asignaciones$#', $route, $m) && $method === 'GET') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->companyAssignments((int)$m[1]);
+  exit;
+}
+if (preg_match('#^/admin/empresas/(\d+)/fiscal-cupos/asignaciones$#', $route, $m) && $method === 'POST') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->createAssignment((int)$m[1], $body);
+  exit;
+}
+if (preg_match('#^/admin/fiscal/cupos/asignaciones/(\d+)/movimientos$#', $route, $m) && $method === 'GET') {
+  requireAdmin();
+  (new AdminFiscalCupoController())->movements((int)$m[1]);
   exit;
 }
 // Empresas (PROTEGIDO)

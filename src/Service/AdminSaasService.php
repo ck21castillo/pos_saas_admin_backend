@@ -13,6 +13,15 @@ final class AdminSaasService
 {
     private const ESTADOS = ['PRUEBA', 'ACTIVA', 'POR_VENCER', 'VENCIDA', 'SUSPENDIDA'];
     private const CICLOS = ['MENSUAL', 'ANUAL'];
+    private const PUBLIC_OFFER_CYCLES = ['MENSUAL', 'ANUAL'];
+    private const FALLBACK_PUBLIC_FAMILY = [
+        'codigo' => 'OTROS',
+        'nombre' => 'Otros planes',
+        'descripcion' => null,
+        'orden' => 999999,
+        'activa' => true,
+        'respaldo' => true,
+    ];
     private const CORE_BASE_PERMISSION_CODES = [
         'TESORERIA__VER',
         'TESORERIA__CONFIGURAR',
@@ -33,20 +42,26 @@ final class AdminSaasService
 
     public function listPlans(PDO $pdo, bool $onlyActive = false): array
     {
-        $where = $onlyActive ? 'WHERE activo = true' : '';
+        $where = $onlyActive ? 'WHERE p.activo = true' : '';
         $rows = $pdo->query("
             SELECT
-                id_plan, codigo, nombre, descripcion,
-                precio_mensual, precio_anual,
-                usuarios_incluidos, precio_usuario_extra_mensual, precio_usuario_extra_anual,
-                whatsapp_incluido, precio_whatsapp_mensual, precio_whatsapp_anual,
-                visible_publico, activo, orden,
-                landing_titulo, landing_resumen, landing_icono,
-                landing_destacado, landing_etiqueta, landing_cta_texto,
-                created_at, updated_at
-            FROM admin.saas_plan
+                p.id_plan, p.codigo, p.nombre, p.descripcion,
+                p.precio_mensual, p.precio_anual,
+                p.usuarios_incluidos, p.precio_usuario_extra_mensual, p.precio_usuario_extra_anual,
+                p.whatsapp_incluido, p.precio_whatsapp_mensual, p.precio_whatsapp_anual,
+                p.visible_publico, p.activo, p.orden, p.id_familia_publica,
+                p.landing_titulo, p.landing_resumen, p.landing_icono,
+                p.landing_destacado, p.landing_etiqueta, p.landing_cta_texto,
+                p.created_at, p.updated_at,
+                f.codigo AS familia_publica_codigo,
+                f.nombre AS familia_publica_nombre,
+                f.descripcion AS familia_publica_descripcion,
+                f.orden AS familia_publica_orden,
+                f.activa AS familia_publica_activa
+            FROM admin.saas_plan p
+            LEFT JOIN admin.saas_plan_familia_publica f ON f.id_familia_publica = p.id_familia_publica
             {$where}
-            ORDER BY orden ASC, id_plan ASC
+            ORDER BY p.orden ASC, p.id_plan ASC
         ")->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
         return array_map([$this, 'normalizePlan'], $rows);
@@ -60,6 +75,10 @@ final class AdminSaasService
             throw new \InvalidArgumentException('PLAN_CODIGO_NOMBRE_REQUERIDOS');
         }
 
+        $familyProvided = array_key_exists('familia_publica_codigo', $body);
+        $familyId = $familyProvided
+            ? $this->publicFamilyIdByCode($pdo, $body['familia_publica_codigo'] ?? null)
+            : null;
         $params = [
             ':codigo' => $codigo,
             ':nombre' => $nombre,
@@ -75,10 +94,12 @@ final class AdminSaasService
             ':visible_publico' => $this->boolParam($body['visible_publico'] ?? true),
             ':activo' => $this->boolParam($body['activo'] ?? true),
             ':orden' => max(0, (int)($body['orden'] ?? 100)),
+            ':familia_publica_id' => $familyId,
         ];
 
         if ($idPlan !== null) {
             $params[':id_plan'] = $idPlan;
+            $params[':familia_publica_provided'] = $familyProvided ? 'true' : 'false';
             $st = $pdo->prepare('
                 UPDATE admin.saas_plan
                 SET codigo = :codigo,
@@ -95,6 +116,10 @@ final class AdminSaasService
                     visible_publico = CAST(:visible_publico AS boolean),
                     activo = CAST(:activo AS boolean),
                     orden = :orden,
+                    id_familia_publica = CASE
+                        WHEN CAST(:familia_publica_provided AS boolean) THEN :familia_publica_id
+                        ELSE id_familia_publica
+                    END,
                     updated_at = now()
                 WHERE id_plan = :id_plan
                 RETURNING *
@@ -107,14 +132,14 @@ final class AdminSaasService
                     precio_mensual, precio_anual,
                     usuarios_incluidos, precio_usuario_extra_mensual, precio_usuario_extra_anual,
                     whatsapp_incluido, precio_whatsapp_mensual, precio_whatsapp_anual,
-                    visible_publico, activo, orden
+                    visible_publico, activo, orden, id_familia_publica
                 )
                 VALUES (
                     :codigo, :nombre, :descripcion,
                     :precio_mensual, :precio_anual,
                     :usuarios_incluidos, :precio_usuario_extra_mensual, :precio_usuario_extra_anual,
                     CAST(:whatsapp_incluido AS boolean), :precio_whatsapp_mensual, :precio_whatsapp_anual,
-                    CAST(:visible_publico AS boolean), CAST(:activo AS boolean), :orden
+                    CAST(:visible_publico AS boolean), CAST(:activo AS boolean), :orden, :familia_publica_id
                 )
                 ON CONFLICT (codigo) DO UPDATE SET
                     nombre = EXCLUDED.nombre,
@@ -130,6 +155,7 @@ final class AdminSaasService
                     visible_publico = EXCLUDED.visible_publico,
                     activo = EXCLUDED.activo,
                     orden = EXCLUDED.orden,
+                    id_familia_publica = EXCLUDED.id_familia_publica,
                     updated_at = now()
                 RETURNING *
             ');
@@ -143,7 +169,64 @@ final class AdminSaasService
 
         $this->ensureCoreBasePermissions($pdo, (int)$row['id_plan']);
 
-        return $this->normalizePlan($row);
+        return $this->getPlan($pdo, (int)$row['id_plan']);
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function listPublicFamilies(PDO $pdo, bool $onlyActive = false): array
+    {
+        $where = $onlyActive ? 'WHERE activa = true' : '';
+        $rows = $pdo->query("\n            SELECT id_familia_publica, codigo, nombre, descripcion, orden, activa, created_at, updated_at\n            FROM admin.saas_plan_familia_publica\n            {$where}\n            ORDER BY orden ASC, codigo ASC\n        ")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        return array_map([$this, 'normalizePublicFamily'], $rows);
+    }
+
+    /** @return array<string,mixed> */
+    public function upsertPublicFamily(PDO $pdo, array $body, ?int $idFamily = null): array
+    {
+        $code = $this->cleanCode($body['codigo'] ?? '');
+        $name = $this->nullableLimitedText($body['nombre'] ?? null, 120);
+        if ($code === '' || $name === null) {
+            throw new \InvalidArgumentException('FAMILIA_PUBLICA_CODIGO_NOMBRE_REQUERIDOS');
+        }
+        if (strlen($code) > 64) {
+            throw new \InvalidArgumentException('FAMILIA_PUBLICA_CODIGO_INVALIDO');
+        }
+        $params = [
+            ':codigo' => $code,
+            ':nombre' => $name,
+            ':descripcion' => $this->nullableLimitedText($body['descripcion'] ?? null, 360),
+            ':orden' => max(0, (int)($body['orden'] ?? 100)),
+            ':activa' => $this->boolParam($body['activa'] ?? true),
+        ];
+        if ($idFamily === null) {
+            $st = $pdo->prepare('
+                INSERT INTO admin.saas_plan_familia_publica (codigo, nombre, descripcion, orden, activa)
+                VALUES (:codigo, :nombre, :descripcion, :orden, CAST(:activa AS boolean))
+                RETURNING *
+            ');
+        } else {
+            $params[':id'] = $idFamily;
+            $st = $pdo->prepare('
+                UPDATE admin.saas_plan_familia_publica
+                SET codigo = :codigo, nombre = :nombre, descripcion = :descripcion,
+                    orden = :orden, activa = CAST(:activa AS boolean), updated_at = now()
+                WHERE id_familia_publica = :id
+                RETURNING *
+            ');
+        }
+        try {
+            $st->execute($params);
+        } catch (\PDOException $e) {
+            if ((string)$e->getCode() === '23505') {
+                throw new \InvalidArgumentException('FAMILIA_PUBLICA_CODIGO_DUPLICADO');
+            }
+            throw $e;
+        }
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($row)) {
+            throw new \RuntimeException('FAMILIA_PUBLICA_NO_ENCONTRADA');
+        }
+        return $this->normalizePublicFamily($row);
     }
 
     /** @return array<string, mixed> */
@@ -151,10 +234,20 @@ final class AdminSaasService
     {
         $plan = $this->getPlan($pdo, $idPlan);
         $benefits = $pdo->prepare('
-            SELECT id_beneficio, codigo_capacidad, titulo, descripcion, icono, incluido, orden
-            FROM admin.saas_plan_beneficio
-            WHERE id_plan = :plan
-            ORDER BY orden ASC, id_beneficio ASC
+            SELECT
+                b.id_beneficio,
+                b.id_funcion_publica,
+                f.codigo AS codigo_funcion_publica,
+                b.codigo_capacidad,
+                b.titulo,
+                b.descripcion,
+                b.icono,
+                b.incluido,
+                b.orden
+            FROM admin.saas_plan_beneficio b
+            LEFT JOIN admin.saas_funcion_publica f ON f.id_funcion_publica = b.id_funcion_publica
+            WHERE b.id_plan = :plan
+            ORDER BY b.orden ASC, b.id_beneficio ASC
         ');
         $benefits->execute([':plan' => $idPlan]);
 
@@ -162,11 +255,133 @@ final class AdminSaasService
             'plan' => $plan,
             'beneficios' => array_map(function (array $row): array {
                 $row['id_beneficio'] = (int)$row['id_beneficio'];
+                $row['id_funcion_publica'] = $row['id_funcion_publica'] === null ? null : (int)$row['id_funcion_publica'];
                 $row['incluido'] = $this->bool($row['incluido'] ?? true);
                 $row['orden'] = (int)$row['orden'];
                 return $row;
             }, $benefits->fetchAll(PDO::FETCH_ASSOC) ?: []),
+            'ofertas_por_ciclo' => $this->publicOffers($pdo, $plan),
         ];
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function listAvailablePublicFeatures(PDO $pdo, int $idPlan): array
+    {
+        $this->getPlan($pdo, $idPlan);
+        $st = $pdo->prepare('
+            SELECT
+                f.id_funcion_publica,
+                f.codigo,
+                f.titulo,
+                f.descripcion,
+                f.icono,
+                f.codigo_capacidad,
+                f.orden,
+                f.activa,
+                (b.id_beneficio IS NOT NULL) AS importada
+            FROM admin.saas_funcion_publica f
+            LEFT JOIN admin.saas_plan_beneficio b
+                ON b.id_plan = :plan
+               AND b.id_funcion_publica = f.id_funcion_publica
+            WHERE f.activa = true
+            ORDER BY f.orden ASC, f.titulo ASC, f.id_funcion_publica ASC
+        ');
+        $st->execute([':plan' => $idPlan]);
+
+        return array_map([$this, 'normalizePublicFeature'], $st->fetchAll(PDO::FETCH_ASSOC) ?: []);
+    }
+
+    /** @return array<string,mixed> */
+    public function importPlanPublicFeatures(PDO $pdo, int $idPlan, array $body, int $actorId, string $actorEmail): array
+    {
+        $featureIds = $this->normalizePublicFeatureIds($body['ids_funcion_publica'] ?? null);
+        $before = $this->getPlanPublicProfile($pdo, $idPlan);
+        $started = !$pdo->inTransaction();
+        if ($started) {
+            $pdo->beginTransaction();
+        }
+
+        try {
+            $placeholders = [];
+            $params = [':plan' => $idPlan];
+            foreach ($featureIds as $index => $featureId) {
+                $key = ':feature_' . $index;
+                $placeholders[] = $key;
+                $params[$key] = $featureId;
+            }
+            $catalog = $pdo->prepare('
+                SELECT
+                    f.id_funcion_publica,
+                    f.codigo_capacidad,
+                    f.titulo,
+                    f.descripcion,
+                    f.icono
+                FROM admin.saas_funcion_publica f
+                WHERE f.activa = true
+                  AND f.id_funcion_publica IN (' . implode(', ', $placeholders) . ')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM admin.saas_plan_beneficio b
+                      WHERE b.id_plan = :plan
+                        AND b.id_funcion_publica = f.id_funcion_publica
+                  )
+                ORDER BY f.orden ASC, f.titulo ASC, f.id_funcion_publica ASC
+            ');
+            $catalog->execute($params);
+            $features = $catalog->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+            $known = $pdo->prepare('
+                SELECT count(*)
+                FROM admin.saas_funcion_publica
+                WHERE activa = true
+                  AND id_funcion_publica IN (' . implode(', ', $placeholders) . ')
+            ');
+            $known->execute(array_filter($params, static fn (string $key): bool => $key !== ':plan', ARRAY_FILTER_USE_KEY));
+            if ((int)$known->fetchColumn() !== count($featureIds)) {
+                throw new \InvalidArgumentException('FUNCION_PUBLICA_NO_ENCONTRADA_O_INACTIVA');
+            }
+
+            $maxOrder = $pdo->prepare('SELECT COALESCE(MAX(orden), 0) FROM admin.saas_plan_beneficio WHERE id_plan = :plan');
+            $maxOrder->execute([':plan' => $idPlan]);
+            $nextOrder = (int)$maxOrder->fetchColumn();
+            $insert = $pdo->prepare('
+                INSERT INTO admin.saas_plan_beneficio
+                    (id_plan, id_funcion_publica, codigo_capacidad, titulo, descripcion, icono, incluido, orden)
+                VALUES
+                    (:plan, :feature, :capacidad, :titulo, :descripcion, :icono, true, :orden)
+                ON CONFLICT (id_plan, id_funcion_publica)
+                    WHERE id_funcion_publica IS NOT NULL
+                DO NOTHING
+            ');
+            $imported = 0;
+            foreach ($features as $feature) {
+                $nextOrder += 10;
+                $insert->execute([
+                    ':plan' => $idPlan,
+                    ':feature' => (int)$feature['id_funcion_publica'],
+                    ':capacidad' => $feature['codigo_capacidad'],
+                    ':titulo' => $feature['titulo'],
+                    ':descripcion' => $feature['descripcion'],
+                    ':icono' => $feature['icono'],
+                    ':orden' => $nextOrder,
+                ]);
+                $imported += $insert->rowCount();
+            }
+
+            $after = $this->getPlanPublicProfile($pdo, $idPlan);
+            if ($imported > 0) {
+                $this->audit($pdo, $actorId, $actorEmail, 'SAAS_PLAN_PUBLIC_FEATURES_IMPORT', 'saas_plan', $idPlan, $before, $after);
+            }
+            if ($started) {
+                $pdo->commit();
+            }
+            return array_merge($after, ['importadas' => $imported]);
+        } catch (\Throwable $e) {
+            if ($started && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     /** @return array<string, mixed> */
@@ -180,6 +395,15 @@ final class AdminSaasService
         $cta = $this->nullableLimitedText($body['landing_cta_texto'] ?? null, 80) ?? 'Solicitar invitacion';
         $highlighted = $this->boolParam($body['landing_destacado'] ?? false);
         $benefits = $this->normalizePublicBenefits($body['beneficios'] ?? []);
+        $familyProvided = array_key_exists('familia_publica_codigo', $body);
+        $familyId = $familyProvided
+            ? $this->publicFamilyIdByCode($pdo, $body['familia_publica_codigo'] ?? null)
+            : null;
+        $offersProvided = array_key_exists('ofertas_por_ciclo', $body);
+        $offers = $offersProvided ? $this->normalizePublicOffers($body['ofertas_por_ciclo']) : [];
+        if ($offersProvided) {
+            $this->assertOffersDoNotPromiseUnavailableFiscalNotes($pdo, $idPlan, $offers);
+        }
 
         $started = !$pdo->inTransaction();
         if ($started) {
@@ -187,6 +411,7 @@ final class AdminSaasService
         }
 
         try {
+            $this->assertPublicBenefitFeatureReferences($pdo, $benefits);
             $update = $pdo->prepare('
                 UPDATE admin.saas_plan
                 SET landing_titulo = :title,
@@ -195,6 +420,10 @@ final class AdminSaasService
                     landing_destacado = CAST(:highlighted AS boolean),
                     landing_etiqueta = :label,
                     landing_cta_texto = :cta,
+                    id_familia_publica = CASE
+                        WHEN CAST(:family_provided AS boolean) THEN :family_id
+                        ELSE id_familia_publica
+                    END,
                     updated_at = now()
                 WHERE id_plan = :plan
             ');
@@ -206,18 +435,21 @@ final class AdminSaasService
                 ':highlighted' => $highlighted ? 'true' : 'false',
                 ':label' => $label,
                 ':cta' => $cta,
+                ':family_provided' => $familyProvided ? 'true' : 'false',
+                ':family_id' => $familyId,
             ]);
 
             $pdo->prepare('DELETE FROM admin.saas_plan_beneficio WHERE id_plan = :plan')->execute([':plan' => $idPlan]);
             $insert = $pdo->prepare('
                 INSERT INTO admin.saas_plan_beneficio
-                    (id_plan, codigo_capacidad, titulo, descripcion, icono, incluido, orden)
+                    (id_plan, id_funcion_publica, codigo_capacidad, titulo, descripcion, icono, incluido, orden)
                 VALUES
-                    (:plan, :capacidad, :titulo, :descripcion, :icono, CAST(:incluido AS boolean), :orden)
+                    (:plan, :funcion, :capacidad, :titulo, :descripcion, :icono, CAST(:incluido AS boolean), :orden)
             ');
             foreach ($benefits as $benefit) {
                 $insert->execute([
                     ':plan' => $idPlan,
+                    ':funcion' => $benefit['id_funcion_publica'],
                     ':capacidad' => $benefit['codigo_capacidad'],
                     ':titulo' => $benefit['titulo'],
                     ':descripcion' => $benefit['descripcion'],
@@ -225,6 +457,36 @@ final class AdminSaasService
                     ':incluido' => $benefit['incluido'] ? 'true' : 'false',
                     ':orden' => $benefit['orden'],
                 ]);
+            }
+
+            if ($offersProvided) {
+                $offerInsert = $pdo->prepare('
+                    INSERT INTO admin.saas_plan_oferta_publica
+                        (id_plan, ciclo, emisiones_facturacion_electronica,
+                         beneficio_emisiones_titulo, beneficio_emisiones_descripcion, beneficio_emisiones_icono,
+                         activa_publicamente, created_at, updated_at)
+                    VALUES
+                        (:plan, :ciclo, :emisiones, :beneficio_titulo, :beneficio_descripcion, :beneficio_icono,
+                         CAST(:activa AS boolean), now(), now())
+                    ON CONFLICT (id_plan, ciclo) DO UPDATE
+                    SET emisiones_facturacion_electronica = EXCLUDED.emisiones_facturacion_electronica,
+                        beneficio_emisiones_titulo = EXCLUDED.beneficio_emisiones_titulo,
+                        beneficio_emisiones_descripcion = EXCLUDED.beneficio_emisiones_descripcion,
+                        beneficio_emisiones_icono = EXCLUDED.beneficio_emisiones_icono,
+                        activa_publicamente = EXCLUDED.activa_publicamente,
+                        updated_at = now()
+                ');
+                foreach ($offers as $offer) {
+                    $offerInsert->execute([
+                        ':plan' => $idPlan,
+                        ':ciclo' => $offer['ciclo'],
+                        ':emisiones' => $offer['emisiones_facturacion_electronica'],
+                        ':beneficio_titulo' => $offer['beneficio_emisiones']['titulo'],
+                        ':beneficio_descripcion' => $offer['beneficio_emisiones']['descripcion'],
+                        ':beneficio_icono' => $offer['beneficio_emisiones']['icono'],
+                        ':activa' => $offer['activa_publicamente'] ? 'true' : 'false',
+                    ]);
+                }
             }
 
             $after = $this->getPlanPublicProfile($pdo, $idPlan);
@@ -757,7 +1019,18 @@ final class AdminSaasService
             throw new \InvalidArgumentException('PLAN_REQUERIDO');
         }
 
-        $st = $pdo->prepare('SELECT * FROM admin.saas_plan WHERE id_plan = :id LIMIT 1');
+        $st = $pdo->prepare('
+            SELECT p.*,
+                   f.codigo AS familia_publica_codigo,
+                   f.nombre AS familia_publica_nombre,
+                   f.descripcion AS familia_publica_descripcion,
+                   f.orden AS familia_publica_orden,
+                   f.activa AS familia_publica_activa
+            FROM admin.saas_plan p
+            LEFT JOIN admin.saas_plan_familia_publica f ON f.id_familia_publica = p.id_familia_publica
+            WHERE p.id_plan = :id
+            LIMIT 1
+        ');
         $st->execute([':id' => $idPlan]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         if (!is_array($row)) {
@@ -926,7 +1199,108 @@ final class AdminSaasService
         $row['visible_publico'] = $this->bool($row['visible_publico'] ?? true);
         $row['activo'] = $this->bool($row['activo'] ?? false);
         $row['landing_destacado'] = $this->bool($row['landing_destacado'] ?? false);
+        $row['familia_publica'] = $this->publicFamilyFromPlanRow($row);
         return $row;
+    }
+
+    /** @return array<string,mixed> */
+    private function publicFamilyFromPlanRow(array $row): array
+    {
+        if (($row['familia_publica_codigo'] ?? null) === null || trim((string)$row['familia_publica_codigo']) === '') {
+            return self::FALLBACK_PUBLIC_FAMILY;
+        }
+        return [
+            'codigo' => (string)$row['familia_publica_codigo'],
+            'nombre' => (string)($row['familia_publica_nombre'] ?? $row['familia_publica_codigo']),
+            'descripcion' => $row['familia_publica_descripcion'] === null ? null : (string)$row['familia_publica_descripcion'],
+            'orden' => (int)($row['familia_publica_orden'] ?? 999999),
+            'activa' => $this->bool($row['familia_publica_activa'] ?? false),
+            'respaldo' => false,
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function normalizePublicFamily(array $row): array
+    {
+        return [
+            'id_familia_publica' => (int)$row['id_familia_publica'],
+            'codigo' => (string)$row['codigo'],
+            'nombre' => (string)$row['nombre'],
+            'descripcion' => $row['descripcion'] === null ? null : (string)$row['descripcion'],
+            'orden' => (int)$row['orden'],
+            'activa' => $this->bool($row['activa'] ?? false),
+            'created_at' => $row['created_at'] ?? null,
+            'updated_at' => $row['updated_at'] ?? null,
+        ];
+    }
+
+    private function publicFamilyIdByCode(PDO $pdo, mixed $value): ?int
+    {
+        $code = $this->cleanCode($value ?? '');
+        if ($code === '') return null;
+        $st = $pdo->prepare('SELECT id_familia_publica FROM admin.saas_plan_familia_publica WHERE codigo = :codigo LIMIT 1');
+        $st->execute([':codigo' => $code]);
+        $id = $st->fetchColumn();
+        if ($id === false) {
+            throw new \InvalidArgumentException('FAMILIA_PUBLICA_NO_ENCONTRADA');
+        }
+        return (int)$id;
+    }
+
+    /** @param array<string,mixed> $plan @return array{MENSUAL:array<string,mixed>,ANUAL:array<string,mixed>} */
+    private function publicOffers(PDO $pdo, array $plan): array
+    {
+        $st = $pdo->prepare('
+            SELECT ciclo, emisiones_facturacion_electronica,
+                   beneficio_emisiones_titulo, beneficio_emisiones_descripcion, beneficio_emisiones_icono,
+                   activa_publicamente
+            FROM admin.saas_plan_oferta_publica
+            WHERE id_plan = :plan
+        ');
+        $st->execute([':plan' => (int)$plan['id_plan']]);
+        $stored = [];
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $stored[(string)$row['ciclo']] = $row;
+        }
+        $offers = [];
+        foreach (self::PUBLIC_OFFER_CYCLES as $cycle) {
+            $prices = self::publicOfferPrices(
+                (float)$plan['precio_mensual'],
+                (float)$plan['precio_anual'],
+                $cycle
+            );
+            $row = $stored[$cycle] ?? [];
+            $offers[$cycle] = [
+                'ciclo' => $cycle,
+                'precio_cobrado' => $prices['precio_cobrado'],
+                'precio_equivalente_mensual' => $prices['precio_equivalente_mensual'],
+                'emisiones_facturacion_electronica' => array_key_exists('emisiones_facturacion_electronica', $row) && $row['emisiones_facturacion_electronica'] !== null
+                    ? (int)$row['emisiones_facturacion_electronica']
+                    : null,
+                'beneficio_emisiones' => [
+                    'titulo' => $row['beneficio_emisiones_titulo'] ?? null,
+                    'descripcion' => $row['beneficio_emisiones_descripcion'] ?? null,
+                    'icono' => $row['beneficio_emisiones_icono'] ?? null,
+                ],
+                'activa_publicamente' => array_key_exists('activa_publicamente', $row)
+                    ? $this->bool($row['activa_publicamente'])
+                    : true,
+            ];
+        }
+        return $offers;
+    }
+
+    /** @return array{precio_cobrado:float,precio_equivalente_mensual:float} */
+    public static function publicOfferPrices(float $monthlyPrice, float $annualPrice, string $cycle): array
+    {
+        if (!in_array($cycle, self::PUBLIC_OFFER_CYCLES, true)) {
+            throw new \InvalidArgumentException('OFERTA_PUBLICA_CICLO_INVALIDO');
+        }
+        $charged = $cycle === 'ANUAL' ? $annualPrice : $monthlyPrice;
+        return [
+            'precio_cobrado' => round($charged, 2),
+            'precio_equivalente_mensual' => round($cycle === 'ANUAL' ? $charged / 12 : $charged, 2),
+        ];
     }
 
     private function normalizePaymentChannel(array $row): array
@@ -1087,7 +1461,88 @@ final class AdminSaasService
         return $icon;
     }
 
-    /** @return list<array{codigo_capacidad:?string,titulo:string,descripcion:?string,icono:string,incluido:bool,orden:int}> */
+    /** @return list<array{ciclo:string,emisiones_facturacion_electronica:?int,beneficio_emisiones:array{titulo:?string,descripcion:?string,icono:?string},activa_publicamente:bool}> */
+    private function normalizePublicOffers(mixed $value): array
+    {
+        if (!is_array($value)) {
+            throw new \InvalidArgumentException('OFERTAS_PUBLICAS_INVALIDAS');
+        }
+        $offers = [];
+        foreach (self::PUBLIC_OFFER_CYCLES as $cycle) {
+            $raw = $value[$cycle] ?? null;
+            if (!is_array($raw)) {
+                throw new \InvalidArgumentException('OFERTA_PUBLICA_CICLO_REQUERIDA');
+            }
+            $emissions = $raw['emisiones_facturacion_electronica'] ?? null;
+            if ($emissions === '' || $emissions === null) {
+                $emissions = null;
+            } else {
+                $emissions = filter_var($emissions, FILTER_VALIDATE_INT);
+                if ($emissions === false || (int)$emissions < 0) {
+                    throw new \InvalidArgumentException('OFERTA_PUBLICA_EMISIONES_INVALIDAS');
+                }
+                $emissions = (int)$emissions;
+            }
+            $benefit = $raw['beneficio_emisiones'] ?? null;
+            if ($benefit !== null && !is_array($benefit)) {
+                throw new \InvalidArgumentException('OFERTA_PUBLICA_BENEFICIO_INVALIDO');
+            }
+            $benefit ??= [];
+            $title = $this->nullableLimitedText($benefit['titulo'] ?? null, 120);
+            $description = $this->nullableLimitedText($benefit['descripcion'] ?? null, 280);
+            $iconRaw = $this->nullableText($benefit['icono'] ?? null);
+            $offers[] = [
+                'ciclo' => $cycle,
+                'emisiones_facturacion_electronica' => $emissions,
+                'beneficio_emisiones' => [
+                    'titulo' => $title,
+                    'descripcion' => $description,
+                    'icono' => $iconRaw === null ? null : $this->landingIcon($iconRaw),
+                ],
+                'activa_publicamente' => $this->bool($raw['activa_publicamente'] ?? true),
+            ];
+        }
+        return $offers;
+    }
+
+    /** @param list<array{ciclo:string,emisiones_facturacion_electronica:?int,beneficio_emisiones:array{titulo:?string,descripcion:?string,icono:?string},activa_publicamente:bool}> $offers */
+    private function assertOffersDoNotPromiseUnavailableFiscalNotes(PDO $pdo, int $idPlan, array $offers): void
+    {
+        $copy = '';
+        foreach ($offers as $offer) {
+            $copy .= ' ' . (string)$offer['beneficio_emisiones']['titulo'];
+            $copy .= ' ' . (string)$offer['beneficio_emisiones']['descripcion'];
+        }
+        if (!$this->mentionsFiscalNotes($copy)) return;
+
+        $st = $pdo->prepare('
+            SELECT EXISTS (
+                SELECT 1
+                FROM admin.saas_plan_capacidad
+                WHERE id_plan = :plan
+                  AND codigo_capacidad = :code
+                  AND incluida = true
+            )
+        ');
+        $st->execute([':plan' => $idPlan, ':code' => 'NOTAS_FISCALES']);
+        if (!$this->bool($st->fetchColumn())) {
+            throw new \InvalidArgumentException('OFERTA_PUBLICA_NOTAS_FISCALES_NO_INCLUIDAS');
+        }
+    }
+
+    private function mentionsFiscalNotes(string $copy): bool
+    {
+        $normalized = mb_strtolower(strtr($copy, [
+            'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u',
+            'Á' => 'a', 'É' => 'e', 'Í' => 'i', 'Ó' => 'o', 'Ú' => 'u',
+        ]));
+        foreach (['nota fiscal', 'notas fiscales', 'nota credito', 'notas credito', 'nota debito', 'notas debito'] as $term) {
+            if (str_contains($normalized, $term)) return true;
+        }
+        return false;
+    }
+
+    /** @return list<array{id_funcion_publica:?int,codigo_capacidad:?string,titulo:string,descripcion:?string,icono:string,incluido:bool,orden:int}> */
     private function normalizePublicBenefits(mixed $value): array
     {
         if (!is_array($value)) {
@@ -1098,6 +1553,7 @@ final class AdminSaasService
         }
 
         $benefits = [];
+        $featureIds = [];
         foreach ($value as $index => $raw) {
             if (!is_array($raw)) {
                 throw new \InvalidArgumentException('BENEFICIO_PUBLICO_INVALIDO');
@@ -1113,7 +1569,19 @@ final class AdminSaasService
                     throw new \InvalidArgumentException('BENEFICIO_CAPACIDAD_INVALIDA');
                 }
             }
+            $featureId = $raw['id_funcion_publica'] ?? null;
+            if ($featureId !== null && (!is_numeric($featureId) || (int)$featureId <= 0)) {
+                throw new \InvalidArgumentException('BENEFICIO_PUBLICO_FUNCION_INVALIDA');
+            }
+            $featureId = $featureId === null ? null : (int)$featureId;
+            if ($featureId !== null && isset($featureIds[$featureId])) {
+                throw new \InvalidArgumentException('BENEFICIO_PUBLICO_FUNCION_DUPLICADA');
+            }
+            if ($featureId !== null) {
+                $featureIds[$featureId] = true;
+            }
             $benefits[] = [
+                'id_funcion_publica' => $featureId,
                 'codigo_capacidad' => $code,
                 'titulo' => $title,
                 'descripcion' => $this->nullableLimitedText($raw['descripcion'] ?? null, 280),
@@ -1123,6 +1591,66 @@ final class AdminSaasService
             ];
         }
         return $benefits;
+    }
+
+    /** @return list<int> */
+    private function normalizePublicFeatureIds(mixed $value): array
+    {
+        if (!is_array($value) || $value === [] || count($value) > 24) {
+            throw new \InvalidArgumentException('FUNCIONES_PUBLICAS_INVALIDAS');
+        }
+        $ids = [];
+        foreach ($value as $raw) {
+            if (!is_numeric($raw) || (int)$raw <= 0) {
+                throw new \InvalidArgumentException('FUNCION_PUBLICA_INVALIDA');
+            }
+            $ids[(int)$raw] = true;
+        }
+        return array_keys($ids);
+    }
+
+    /** @param list<array{id_funcion_publica:?int}> $benefits */
+    private function assertPublicBenefitFeatureReferences(PDO $pdo, array $benefits): void
+    {
+        $featureIds = array_values(array_unique(array_filter(array_map(
+            static fn (array $benefit): ?int => $benefit['id_funcion_publica'],
+            $benefits
+        ), static fn (?int $id): bool => $id !== null)));
+        if ($featureIds === []) {
+            return;
+        }
+        $placeholders = [];
+        $params = [];
+        foreach ($featureIds as $index => $featureId) {
+            $key = ':feature_' . $index;
+            $placeholders[] = $key;
+            $params[$key] = $featureId;
+        }
+        $st = $pdo->prepare('
+            SELECT count(*)
+            FROM admin.saas_funcion_publica
+            WHERE id_funcion_publica IN (' . implode(', ', $placeholders) . ')
+        ');
+        $st->execute($params);
+        if ((int)$st->fetchColumn() !== count($featureIds)) {
+            throw new \InvalidArgumentException('BENEFICIO_PUBLICO_FUNCION_NO_ENCONTRADA');
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function normalizePublicFeature(array $row): array
+    {
+        return [
+            'id_funcion_publica' => (int)$row['id_funcion_publica'],
+            'codigo' => (string)$row['codigo'],
+            'titulo' => (string)$row['titulo'],
+            'descripcion' => $row['descripcion'] === null ? null : (string)$row['descripcion'],
+            'icono' => (string)$row['icono'],
+            'codigo_capacidad' => $row['codigo_capacidad'] === null ? null : (string)$row['codigo_capacidad'],
+            'orden' => (int)$row['orden'],
+            'activa' => $this->bool($row['activa'] ?? false),
+            'importada' => $this->bool($row['importada'] ?? false),
+        ];
     }
 
     private function money(mixed $value): float

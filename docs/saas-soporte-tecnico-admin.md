@@ -94,12 +94,72 @@ mismo plan; no crean una segunda catalogacion comercial. El panel permite
 editar titulo, resumen, icono, etiqueta, CTA, destacado y beneficios ordenados.
 La API publica solo devuelve planes `activo` y `visible_publico`.
 
+### Familias y ofertas por ciclo
+
+La ficha publica ahora puede vincular cada plan a una familia administrable
+(`POS`, `SERVICIO_TECNICO`, `PYME` u otra creada desde el panel). Un plan sin
+familia no desaparece: backend lo entrega en la familia de respaldo `OTROS`.
+
+Cada ficha expone dos ofertas editoriales, `MENSUAL` y `ANUAL`. El precio nunca
+se duplica: se deriva respectivamente de `precio_mensual` y `precio_anual` de
+`admin.saas_plan`; la equivalencia mensual anual se redondea a dos decimales en
+backend. Las emisiones de facturacion electronica son texto comercial publico,
+nullable y sin efecto operativo mientras se diligencian.
+
+Estas ofertas no crean asignaciones de `fiscal_cupo_*`, no llaman Laravel y no
+alteran suscripciones, capacidades, permisos, modulos ni tenants. La
+asignacion de cupos reales conserva su flujo manual administrativo separado.
+
+Cada oferta puede tener ademas `beneficio_emisiones`: titulo, descripcion de
+ayuda e icono para mostrar las emisiones como el primer item de `Incluye` sin
+duplicar los beneficios comunes. Esta metadata tambien es opcional. El backend
+rechaza texto que prometa notas credito, debito o fiscales si el plan no tiene
+incluida la capacidad comercial `NOTAS_FISCALES`.
+
+### Catalogo reutilizable de funciones editoriales
+
+`admin.saas_funcion_publica` conserva la plantilla reutilizable de cada
+funcion: codigo, titulo, explicacion del boton `?`, icono, orden y capacidad
+informativa opcional. Las funciones de un plan siguen siendo filas propias de
+`admin.saas_plan_beneficio`: al importarlas se copia la plantilla, se conserva
+la referencia al catalogo y luego puede ajustarse el texto, orden o estado
+`incluido` exclusivamente para ese plan.
+
+El catalogo no activa accesos comerciales. Importar, atenuar o retirar una
+funcion solo modifica la ficha publica; nunca cambia modulos, permisos,
+capacidades, suscripciones ni tenants.
+
+Contrato administrativo protegido:
+
+- `GET /admin/saas/planes/{idPlan}/publico/funciones-disponibles`
+  devuelve las funciones activas del catalogo e indica `importada`.
+- `POST /admin/saas/planes/{idPlan}/publico/funciones` recibe
+  `{ "ids_funcion_publica": [1, 2] }`, importa solo las no presentes y es
+  idempotente.
+
+La migracion inicial crea el catalogo a partir de los beneficios existentes y
+los enlaza por titulo sin sobrescribir sus copias por plan. Debe ejecutarse
+antes de desplegar el runtime que consulta o guarda `id_funcion_publica`.
+
+El contrato de administracion queda en:
+
+- `GET|POST /admin/saas/familias-publicas`
+- `PUT /admin/saas/familias-publicas/{idFamilia}`
+- `GET|PUT /admin/saas/planes/{idPlan}/publico`
+
+El ultimo endpoint entrega `plan.familia_publica`, beneficios comunes y
+`ofertas_por_ciclo.MENSUAL|ANUAL`. El endpoint publico de `pos_saas` debe
+consumir este mismo modelo en su bloque correspondiente; no se modifica desde
+este repositorio.
+
 Para desplegar esta parte, ejecutar una vez y en este orden en
 `bersano_control`:
 
 ```text
 database/manual/2026-10-04_saas_plan_public_profile.sql
 database/manual/2026-10-04_saas_plan_public_catalogo_editorial.sql
+database/manual/2026-11-26_saas_plan_public_familias_ofertas.sql
+database/manual/2026-11-30_saas_funciones_publicas_catalogo.sql
 ```
 
 La segunda reconciliacion carga la matriz completa de funciones historicas

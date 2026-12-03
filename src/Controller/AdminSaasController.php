@@ -50,6 +50,34 @@ final class AdminSaasController
         });
     }
 
+    public function listPublicFamilies(): void
+    {
+        try {
+            Response::json([
+                'ok' => true,
+                'items' => $this->service->listPublicFamilies(Database::getConnection(), $this->queryBool('active')),
+            ]);
+        } catch (\RuntimeException $e) {
+            $this->knownError($e);
+        } catch (\Throwable $e) {
+            $this->serverError($e);
+        }
+    }
+
+    public function createPublicFamily(array $body): void
+    {
+        $this->write(function () use ($body) {
+            return ['item' => $this->service->upsertPublicFamily(Database::getConnection(), $body)];
+        }, 201);
+    }
+
+    public function updatePublicFamily(int $idFamily, array $body): void
+    {
+        $this->write(function () use ($idFamily, $body) {
+            return ['item' => $this->service->upsertPublicFamily(Database::getConnection(), $body, $idFamily)];
+        });
+    }
+
     public function showPlanPublicProfile(int $idPlan): void
     {
         try {
@@ -59,6 +87,33 @@ final class AdminSaasController
         } catch (\Throwable $e) {
             $this->serverError($e);
         }
+    }
+
+    public function listAvailablePlanPublicFeatures(int $idPlan): void
+    {
+        try {
+            Response::json([
+                'ok' => true,
+                'items' => $this->service->listAvailablePublicFeatures(Database::getConnection(), $idPlan),
+            ]);
+        } catch (\RuntimeException $e) {
+            $this->knownError($e);
+        } catch (\Throwable $e) {
+            $this->serverError($e);
+        }
+    }
+
+    public function importPlanPublicFeatures(int $idPlan, array $body): void
+    {
+        $this->write(function () use ($idPlan, $body) {
+            return $this->service->importPlanPublicFeatures(
+                Database::getConnection(),
+                $idPlan,
+                $body,
+                $this->actorId(),
+                $this->actorEmail()
+            );
+        });
     }
 
     public function savePlanPublicProfile(int $idPlan, array $body): void
